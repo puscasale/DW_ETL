@@ -1,0 +1,30 @@
+
+# Python virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local Airflow environment
+airflow/
+
+# Generated staging files
+staging_area/*
+!staging_area/.gitkeep
+
+# Generated rejected records
+rejected_records/*
+!rejected_records/.gitkeep
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
+
+# IDE settings
+.vscode/
+.idea/
