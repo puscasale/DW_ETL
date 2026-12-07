@@ -1,9 +1,8 @@
-
 import os
 import logging
 import polars as pl
 import pendulum
-
+from datetime import timedelta
 from bisect import bisect_left, bisect_right
 from airflow.sdk import dag, task, get_current_context
 
@@ -22,25 +21,92 @@ FLIGHT_MEASURES = [
 
 # Auxiliary functions
 
-def load_df(data_path: str) -> pl.DataFrame:
-    return pl.read_csv(data_path, infer_schema_length=None)
+def load_df(data_path: str, schema_overrides=None) -> pl.DataFrame:
+    return pl.read_csv(
+        data_path,
+        infer_schema_length=None,
+        schema_overrides=schema_overrides
+    )
+
+
+def load_df_lazy(data_path: str, schema_overrides=None) -> pl.LazyFrame:
+    return pl.scan_csv(
+        data_path,
+        infer_schema_length=None,
+        schema_overrides=schema_overrides
+    )
+
+
+def atomic_write_csv(df: pl.DataFrame, path: str):
+    # Write to a temporary file before replacing the checkpoint
+    temp_path = f"{path}.tmp"
+
+    try:
+        df.write_csv(temp_path)
+        os.replace(temp_path, path)
+
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        logging.exception("Could not write CSV %s", path)
+        raise
 
 
 def write_df(df: pl.DataFrame, index=0) -> str:
-    task_id = get_current_context()["task"].task_id
+    context = get_current_context()
 
-    os.makedirs(STAGING_AREA_PATH, exist_ok=True)
+    task_id = context["task"].task_id
+    dag_id = context["dag"].dag_id
+    run_id = context["run_id"]
 
-    path = f"{STAGING_AREA_PATH}/{task_id}_{index}.csv"
-    df.write_csv(path)
+    run_path = os.path.join(
+        STAGING_AREA_PATH,
+        dag_id,
+        run_id
+    )
+
+    os.makedirs(run_path, exist_ok=True)
+
+    path = os.path.join(
+        run_path,
+        f"{task_id}_{index}.csv"
+    )
+
+    atomic_write_csv(df, path)
+
+    logging.info("Checkpoint saved %s", path)
 
     return path
 
 
 def save_rejected(df: pl.DataFrame, filename: str):
+    context = get_current_context()
+
+    dag_id = context["dag"].dag_id
+    run_id = context["run_id"]
+
+    run_path = os.path.join(
+        REJECTED_RECORDS_PATH,
+        dag_id,
+        run_id
+    )
+
+    path = os.path.join(run_path, filename)
+
     if df.height > 0:
-        os.makedirs(REJECTED_RECORDS_PATH, exist_ok=True)
-        df.write_csv(f"{REJECTED_RECORDS_PATH}/{filename}")
+        os.makedirs(run_path, exist_ok=True)
+        atomic_write_csv(df, path)
+
+        logging.info(
+            "Audit file %s saved with %s records",
+            filename, df.height
+        )
+
+    # Remove old audit files if a retry finds no invalid records
+    elif os.path.exists(path):
+        os.remove(path)
+        logging.info("Old audit file removed %s", filename)
 
 
 def extract_aims(table: str) -> str:
@@ -55,7 +121,7 @@ def extract_aims(table: str) -> str:
             infer_schema_length=None
         )
 
-    logging.info("%s extracted: %s records", table, df.height)
+    logging.info("%s extracted %s records", table, df.height)
 
     return write_df(df)
 
@@ -66,7 +132,12 @@ def extract_aims(table: str) -> str:
     tags=["ETL"],
     doc_md="ETL workflow for AircraftUtilization",
     start_date=pendulum.datetime(2026, 1, 1, tz="UTC"),
-    catchup=False
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "retries": 2,
+        "retry_delay": timedelta(seconds=30)
+    }
 )
 def etl_dag():
 
@@ -83,10 +154,13 @@ def etl_dag():
 
     # Data cleaning and validation
 
-    @task(doc_md="BR11: Validate FlightID uniqueness")
-    def clean_BR11(data_path: str):
+    @task(doc_md="BR11 and BR12 Validate flight identifiers")
+    def validate_flight_identifiers(data_path: str):
 
-        df = load_df(data_path)
+        # Keep leading zeros in delay codes
+        df = load_df(data_path, schema_overrides={"delaycode": pl.String})
+
+        # BR11 Validate FlightID uniqueness
 
         duplicates = df.filter(
             ~pl.struct(df.columns).is_first_distinct()
@@ -107,34 +181,37 @@ def etl_dag():
         save_rejected(invalid_df, "br11_invalid_flight_ids.csv")
 
         logging.info(
-            "BR11 - Input: %s, Duplicates: %s, Invalid: %s, Valid: %s",
-            df.height, duplicates.height, invalid_df.height, clean_df.height
+            "BR11 duplicates %s invalid IDs %s valid flights %s",
+            duplicates.height, invalid_df.height, clean_df.height
         )
 
-        return write_df(clean_df)
+        # BR12 Validate FlightID format and consistency
 
-
-    @task(doc_md="BR12: Validate FlightID format and consistency")
-    def clean_BR12(data_path: str):
-
-        df = load_df(data_path)
+        df = clean_df
 
         pattern = r"^[0-9]{6}-[A-Z]{3}-[A-Z]{3}-[0-9]{4}-[A-Z]{2}-[A-Z]{3}$"
-        scheduled = pl.col("scheduleddeparture").str.to_datetime(strict=False)
 
-        # Timezone conversion is used only for FlightID validation.
+        scheduled = pl.col("scheduleddeparture").str.to_datetime(
+            strict=False
+        )
+
+        # Convert the date to UTC only for FlightID validation
         df_checked = df.with_columns(
             pl.col("flightid").str.contains(pattern)
             .fill_null(False).alias("valid_format"),
 
-            pl.col("flightid").str.slice(0, 6).alias("encoded_date"),
-            pl.col("flightid").str.slice(-6, 6).alias("encoded_aircraft"),
+            pl.col("flightid").str.slice(0, 6)
+            .alias("encoded_date"),
 
-            scheduled.dt.strftime("%d%m%y").alias("scheduled_date"),
+            pl.col("flightid").str.slice(-6, 6)
+            .alias("encoded_aircraft"),
+
+            scheduled.dt.strftime("%d%m%y")
+            .alias("scheduled_date"),
 
             scheduled.dt.replace_time_zone(
                 "Europe/Madrid",
-                ambiguous="null",
+                ambiguous="latest",
                 non_existent="null"
             ).dt.convert_time_zone("UTC")
             .dt.strftime("%d%m%y").alias("utc_date")
@@ -142,7 +219,8 @@ def etl_dag():
 
         df_checked = df_checked.with_columns(
             (
-                pl.col("encoded_aircraft") == pl.col("aircraftregistration")
+                pl.col("encoded_aircraft")
+                == pl.col("aircraftregistration")
             ).fill_null(False).alias("valid_aircraft")
         )
 
@@ -161,26 +239,25 @@ def etl_dag():
         )
 
         invalid_df = df_checked.filter(invalid_mask)
-        clean_df = df_checked.filter(~invalid_mask).select(df.columns)
+
+        # Keep the original timestamps and columns
+        clean_df = df_checked.filter(
+            ~invalid_mask
+        ).select(df.columns)
 
         save_rejected(invalid_df, "br12_invalid_flight_ids.csv")
 
-        logging.info("BR12 - Input: %s", df.height)
-        logging.info("BR12 - Invalid format: %s",
-                     df_checked.filter(~pl.col("valid_format")).height)
-        logging.info("BR12 - Aircraft mismatches: %s",
-                     df_checked.filter(~pl.col("valid_aircraft")).height)
-        logging.info("BR12 - Original date mismatches: %s",
-                     df_checked.filter(original_mismatch).height)
-        logging.info("BR12 - UTC date mismatches: %s",
-                     df_checked.filter(utc_mismatch).height)
-        logging.info("BR12 - Invalid: %s, Valid: %s",
-                     invalid_df.height, clean_df.height)
+        logging.info(
+            "BR12 date mismatches before UTC %s after UTC %s invalid IDs %s",
+            df_checked.filter(original_mismatch).height,
+            df_checked.filter(utc_mismatch).height,
+            invalid_df.height
+        )
 
         return write_df(clean_df)
 
 
-    @task(doc_md="BR13: Validate scheduled slot durations")
+    @task(doc_md="BR13 Validate scheduled slot durations")
     def clean_BR13(data_path: str):
 
         df = load_df(data_path)
@@ -196,94 +273,30 @@ def etl_dag():
         save_rejected(invalid_df, "br13_invalid_slots.csv")
 
         logging.info(
-            "BR13 - Input: %s, Invalid: %s, Valid: %s",
-            df.height, invalid_df.height, clean_df.height
+            "BR13 invalid slots %s valid slots %s",
+            invalid_df.height, clean_df.height
         )
 
         return write_df(clean_df)
 
 
-    @task(doc_md="BR14: Validate maximum flight duration")
-    def clean_BR14(data_path: str):
-
-        df = load_df(data_path)
-
-        departure = pl.col("actualdeparture").str.to_datetime(strict=False)
-        arrival = pl.col("actualarrival").str.to_datetime(strict=False)
-
-        invalid_mask = (
-            (~pl.col("cancelled"))
-            & ((arrival - departure) > pl.duration(hours=24))
-        ).fill_null(False)
-
-        invalid_df = df.filter(invalid_mask)
-
-        save_rejected(invalid_df, "br14_invalid_duration.csv")
-
-        # Retain flights for measures other than FlightHours.
-        clean_df = df.with_columns(
-            (~invalid_mask).alias("br14_valid")
-        )
-
-        logging.info(
-            "BR14 - Input: %s, Exceeding 24h: %s, Retained: %s",
-            df.height, invalid_df.height, clean_df.height
-        )
-
-        return write_df(clean_df)
-
-
-    @task(doc_md="BR15: Assign flights to scheduled departure date")
-    def transform_BR15(data_path: str):
-
-        df = load_df(data_path)
-
-        # Preserve the original scheduled departure date for aggregation.
-        df = df.with_columns(
-            pl.col("scheduleddeparture")
-            .str.to_datetime(strict=False)
-            .dt.date().alias("timeID")
-        )
-
-        different_dates = df.filter(
-            (~pl.col("cancelled"))
-            & (
-                pl.col("actualdeparture")
-                .str.to_datetime(strict=False).dt.date()
-                != pl.col("timeID")
-            )
-        )
-
-        missing_dates = df.filter(pl.col("timeID").is_null())
-
-        if missing_dates.height > 0:
-            save_rejected(missing_dates, "br15_missing_time_ids.csv")
-            raise ValueError("BR15: Missing scheduled departure dates.")
-
-        logging.info(
-            "BR15 - Records: %s, Different departure dates: %s, Missing dates: %s",
-            df.height, different_dates.height, missing_dates.height
-        )
-
-        return write_df(df)
-
-
-    @task(doc_md="BR16: Detect overlaps and merge maintenance intervals")
+    @task(doc_md="BR16 Detect overlaps and merge maintenance intervals")
     def clean_BR16(data_path: str):
 
         df = load_df(data_path)
 
-        slot_type = None
+        slot_type = "kind"
 
-        for column in df.columns:
-            values = df.get_column(column).unique().to_list()
+        invalid_slots = df.filter(
+            ~pl.col(slot_type)
+            .is_in(["Flight", "Maintenance"])
+            .fill_null(False)
+        )
 
-            if "Flight" in values and "Maintenance" in values:
-                slot_type = column
-                break
+        save_rejected(invalid_slots, "invalid_slot_types.csv")
 
-        if slot_type is None:
-            raise ValueError("Slot type column was not found.")
+        if invalid_slots.height > 0:
+            raise ValueError("Unexpected slot type")
 
         df_sorted = df.with_columns(
             pl.col("scheduleddeparture").str.to_datetime(),
@@ -297,6 +310,7 @@ def etl_dag():
         mm_pairs = 0
         fm_pairs = 0
 
+        # Check overlaps separately for each aircraft
         for aircraft_df in df_sorted.partition_by("aircraftregistration"):
 
             rows = aircraft_df.to_dicts()
@@ -315,11 +329,12 @@ def etl_dag():
             maintenance_starts = sorted(
                 r["scheduleddeparture"] for r in maintenance
             )
+
             maintenance_ends = sorted(
                 r["scheduledarrival"] for r in maintenance
             )
 
-            # Binary search avoids comparing every pair of slots.
+            # Binary search avoids comparing every pair of slots
             for row in rows:
 
                 start = row["scheduleddeparture"]
@@ -358,7 +373,7 @@ def etl_dag():
             current_start = maintenance[0]["scheduleddeparture"]
             current_end = maintenance[0]["scheduledarrival"]
 
-            # Merge maintenance intervals to prevent double counting.
+            # Merge maintenance intervals to prevent double counting
             for row in maintenance[1:]:
 
                 start = row["scheduleddeparture"]
@@ -383,15 +398,14 @@ def etl_dag():
                 "scheduledarrival": current_end
             })
 
-        # Same-type overlaps are counted twice.
+        # Divide by two because pairs of the same type are counted twice
         ff_pairs //= 2
         mm_pairs //= 2
 
-        if overlapping_slots:
-            save_rejected(
-                pl.DataFrame(overlapping_slots, infer_schema_length=None),
-                "br16_overlapping_slots.csv"
-            )
+        save_rejected(
+            pl.DataFrame(overlapping_slots, infer_schema_length=None),
+            "br16_overlapping_slots.csv"
+        )
 
         merged_df = pl.DataFrame(
             merged_maintenance,
@@ -407,23 +421,92 @@ def etl_dag():
             ).alias("maintenance_hours")
         )
 
-        logging.info("BR16 - Slot type column: %s", slot_type)
-        logging.info("BR16 - Input slots: %s", df.height)
-        logging.info("BR16 - Overlapping slots: %s", len(overlapping_slots))
-        logging.info("BR16 - Flight-Flight pairs: %s", ff_pairs)
-        logging.info("BR16 - Maintenance-Maintenance pairs: %s", mm_pairs)
-        logging.info("BR16 - Flight-Maintenance pairs: %s", fm_pairs)
-        logging.info("BR16 - Original maintenance slots: %s",
-                     df.filter(pl.col(slot_type) == "Maintenance").height)
-        logging.info("BR16 - Merged maintenance intervals: %s", merged_df.height)
+        logging.info(
+            "BR16 overlapping slots %s",
+            len(overlapping_slots)
+        )
+
+        logging.info(
+            "BR16 flight pairs %s maintenance pairs %s mixed pairs %s",
+            ff_pairs, mm_pairs, fm_pairs
+        )
+
+        logging.info(
+            "BR16 merged maintenance intervals %s",
+            merged_df.height
+        )
 
         return write_df(merged_df)
 
 
-    @task(doc_md="BR17: Validate departure and arrival airports")
-    def clean_BR17(data_path: str):
+    @task(doc_md="BR14 BR15 BR17 and BR18 Validate flight data")
+    def validate_flight_data(data_path: str):
 
-        df = load_df(data_path)
+        df = load_df(data_path, schema_overrides={"delaycode": pl.String})
+
+        # Every flight must have a cancellation status
+        invalid_cancelled = df.filter(
+            pl.col("cancelled").is_null()
+        )
+
+        save_rejected(invalid_cancelled, "invalid_cancelled_status.csv")
+
+        if invalid_cancelled.height > 0:
+            raise ValueError("Missing cancellation status")
+
+        departure = pl.col("actualdeparture").str.to_datetime(strict=False)
+        arrival = pl.col("actualarrival").str.to_datetime(strict=False)
+
+        non_cancelled = (~pl.col("cancelled")).fill_null(False)
+
+        # BR14 Validate maximum flight duration
+
+        invalid_mask = (
+            non_cancelled
+            & ((arrival - departure) > pl.duration(hours=24))
+        ).fill_null(False)
+
+        invalid_df = df.filter(invalid_mask)
+
+        save_rejected(invalid_df, "br14_invalid_duration.csv")
+
+        df = df.with_columns(
+            (~invalid_mask).alias("br14_valid")
+        )
+
+        logging.info(
+            "BR14 flights exceeding 24 hours %s",
+            invalid_df.height
+        )
+
+        # BR15 Assign flights to the scheduled departure date
+
+        df = df.with_columns(
+            pl.col("scheduleddeparture")
+            .str.to_datetime(strict=False)
+            .dt.date().alias("timeID")
+        )
+
+        different_dates = df.filter(
+            non_cancelled
+            & (departure.dt.date() != pl.col("timeID"))
+        )
+
+        missing_dates = df.filter(
+            pl.col("timeID").is_null()
+        )
+
+        save_rejected(missing_dates, "br15_missing_time_ids.csv")
+
+        if missing_dates.height > 0:
+            raise ValueError("BR15 Missing scheduled departure dates")
+
+        logging.info(
+            "BR15 different departure dates %s",
+            different_dates.height
+        )
+
+        # BR17 Validate departure and arrival airports
 
         df_checked = df.with_columns(
             pl.col("flightid").str.slice(7, 3)
@@ -433,44 +516,50 @@ def etl_dag():
             .alias("encoded_arrival_airport")
         )
 
-        valid_mask = (
-            (pl.col("encoded_departure_airport") == pl.col("departureairport"))
-            & (pl.col("encoded_arrival_airport") == pl.col("arrivalairport"))
+        valid_airports = (
+            (
+                pl.col("encoded_departure_airport")
+                == pl.col("departureairport")
+            )
+            & (
+                pl.col("encoded_arrival_airport")
+                == pl.col("arrivalairport")
+            )
         ).fill_null(False)
 
-        invalid_df = df_checked.filter(~valid_mask)
+        invalid_df = df_checked.filter(~valid_airports)
 
-        save_rejected(invalid_df, "br17_airport_mismatches.csv")
+        save_rejected(
+            invalid_df,
+            "br17_airport_mismatches.csv"
+        )
 
-        # Airport mismatches may represent diverted flights.
-        clean_df = df_checked.with_columns(
-            valid_mask.alias("br17_valid")
+        # Keep airport mismatches because they may be diverted flights
+        df = df_checked.with_columns(
+            valid_airports.alias("br17_valid")
         ).select(df.columns + ["br17_valid"])
 
         logging.info(
-            "BR17 - Input: %s, Airport mismatches: %s, Retained: %s",
-            df.height, invalid_df.height, clean_df.height
+            "BR17 airport mismatches %s",
+            invalid_df.height
         )
 
-        return write_df(clean_df)
+        # BR18 Validate actual flight durations
 
+        valid_duration = (
+            arrival > departure
+        ).fill_null(False)
 
-    @task(doc_md="BR18: Validate actual flight durations")
-    def clean_BR18(data_path: str):
+        invalid_df = df.filter(
+            non_cancelled & ~valid_duration
+        )
 
-        df = load_df(data_path)
+        save_rejected(
+            invalid_df,
+            "br18_invalid_flight_times.csv"
+        )
 
-        departure = pl.col("actualdeparture").str.to_datetime(strict=False)
-        arrival = pl.col("actualarrival").str.to_datetime(strict=False)
-
-        non_cancelled = (~pl.col("cancelled")).fill_null(False)
-        valid_duration = (arrival > departure).fill_null(False)
-
-        invalid_df = df.filter(non_cancelled & ~valid_duration)
-
-        save_rejected(invalid_df, "br18_invalid_flight_times.csv")
-
-        # Invalid durations are excluded only from FlightHours.
+        # Invalid durations are excluded only from FlightHours
         clean_df = df.with_columns(
             valid_duration.alias("br18_valid"),
 
@@ -481,44 +570,72 @@ def etl_dag():
             ).alias("valid_for_flight_hours")
         )
 
-        logging.info("BR18 - Input: %s", df.height)
-        logging.info("BR18 - Cancelled flights: %s",
-                     df.filter(pl.col("cancelled")).height)
-        logging.info("BR18 - Non-cancelled flights: %s",
-                     df.filter(non_cancelled).height)
-        logging.info("BR18 - Invalid actual durations: %s", invalid_df.height)
-        logging.info("BR18 - Valid flights for FlightHours: %s",
-                     clean_df.filter(pl.col("valid_for_flight_hours")).height)
-        logging.info("BR18 - Retained: %s", clean_df.height)
+        logging.info(
+            "BR18 invalid durations %s valid flights for FlightHours %s",
+            invalid_df.height,
+            clean_df.filter(pl.col("valid_for_flight_hours")).height
+        )
+
+        # Check actual flight overlaps and save them for audit
+        # Keep the original flights because we cannot identify the correct times
+
+        valid_flights = clean_df.filter(
+            pl.col("valid_for_flight_hours")
+        ).with_columns(
+            pl.col("actualdeparture").str.to_datetime(strict=False),
+            pl.col("actualarrival").str.to_datetime(strict=False)
+        )
+
+        overlapping_flights = []
+        overlap_pairs = 0
+
+        for aircraft_df in valid_flights.partition_by("aircraftregistration"):
+
+            rows = aircraft_df.to_dicts()
+
+            starts = sorted(row["actualdeparture"] for row in rows)
+            ends = sorted(row["actualarrival"] for row in rows)
+
+            for row in rows:
+
+                start = row["actualdeparture"]
+                end = row["actualarrival"]
+
+                overlap_count = (
+                    bisect_left(starts, end)
+                    - bisect_right(ends, start)
+                    - 1
+                )
+
+                if overlap_count > 0:
+
+                    overlap_pairs += overlap_count
+
+                    overlapping_flights.append({
+                        **row,
+                        "overlap_count": overlap_count
+                    })
+
+        # Divide by two because each pair is counted twice
+        overlap_pairs //= 2
+
+        save_rejected(
+            pl.DataFrame(overlapping_flights, infer_schema_length=None),
+            "overlapping_actual_flights.csv"
+        )
+
+        logging.info(
+            "Actual flight overlaps %s pairs and %s affected flights",
+            overlap_pairs, len(overlapping_flights)
+        )
 
         return write_df(clean_df)
 
 
     # Flight measures
 
-    @task(doc_md="Calculate flight measures")
+    @task(doc_md="Calculate flight measures using lazy execution")
     def compute_flight_measures(data_path: str):
-
-        df = load_df(data_path)
-
-        df = df.with_columns(
-            pl.col("actualdeparture").str.to_datetime(strict=False),
-            pl.col("actualarrival").str.to_datetime(strict=False),
-            pl.col("scheduleddeparture").str.to_datetime(strict=False),
-            pl.col("timeID").str.to_date(strict=False)
-        )
-
-        df = df.with_columns(
-            (
-                (pl.col("actualarrival") - pl.col("actualdeparture"))
-                .dt.total_microseconds() / 3_600_000_000
-            ).alias("actual_flight_hours"),
-
-            (
-                (pl.col("actualdeparture") - pl.col("scheduleddeparture"))
-                .dt.total_microseconds() / 60_000_000
-            ).alias("delay_minutes")
-        )
 
         non_cancelled = (~pl.col("cancelled")).fill_null(False)
 
@@ -527,7 +644,9 @@ def etl_dag():
             & (pl.col("delaycode").cast(pl.String).str.strip_chars() != "")
         ).fill_null(False)
 
-        # DYR and ADD use qualifying delays between 15 minutes and 6 hours.
+        # Assume the same delay definition for DYR ADD and TDR
+        # Count delays greater than 15 minutes and less than 6 hours
+
         valid_delay = (
             non_cancelled
             & has_delay_code
@@ -535,58 +654,96 @@ def etl_dag():
             & (pl.col("delay_minutes") < 360)
         ).fill_null(False)
 
-        result_df = df.with_columns(
-            pl.when(pl.col("valid_for_flight_hours").fill_null(False))
-            .then(pl.col("actual_flight_hours"))
-            .otherwise(0.0).alias("flightHours"),
+        query = (
+            load_df_lazy(data_path, schema_overrides={"delaycode": pl.String})
 
-            non_cancelled.cast(pl.Int64).alias("flightCycles"),
+            .with_columns(
+                pl.col("actualdeparture").str.to_datetime(strict=False),
+                pl.col("actualarrival").str.to_datetime(strict=False),
+                pl.col("scheduleddeparture").str.to_datetime(strict=False),
+                pl.col("timeID").str.to_date(strict=False)
+            )
 
-            valid_delay.cast(pl.Int64).alias("delays"),
+            # Convert the time differences to hours and minutes
+            .with_columns(
+                (
+                    (pl.col("actualarrival") - pl.col("actualdeparture"))
+                    .dt.total_microseconds() / 3_600_000_000
+                ).alias("actual_flight_hours"),
 
-            pl.when(valid_delay)
-            .then(pl.col("delay_minutes"))
-            .otherwise(0.0).alias("delayedMinutes"),
+                (
+                    (pl.col("actualdeparture") - pl.col("scheduleddeparture"))
+                    .dt.total_microseconds() / 60_000_000
+                ).alias("delay_minutes")
+            )
 
-            pl.col("cancelled").fill_null(False)
-            .cast(pl.Int64).alias("cancellations")
+            .with_columns(
+                pl.when(pl.col("valid_for_flight_hours").fill_null(False))
+                .then(pl.col("actual_flight_hours"))
+                .otherwise(0.0).alias("flightHours"),
 
-        ).select(
-            "flightid",
-            pl.col("aircraftregistration").alias("aircraftID"),
-            "timeID",
-            *FLIGHT_MEASURES
+                non_cancelled.cast(pl.Int64).alias("flightCycles"),
+
+                valid_delay.cast(pl.Int64).alias("delays"),
+
+                pl.when(valid_delay)
+                .then(pl.col("delay_minutes"))
+                .otherwise(0.0).alias("delayedMinutes"),
+
+                pl.col("cancelled").fill_null(False)
+                .cast(pl.Int64).alias("cancellations")
+            )
+
+            .select(
+                "flightid",
+                pl.col("aircraftregistration").alias("aircraftID"),
+                "timeID",
+                *FLIGHT_MEASURES
+            )
         )
 
-        logging.info("Flight measures - Input: %s", df.height)
-        logging.info("Flight measures - Flights with delay code: %s",
-                     df.filter(non_cancelled & has_delay_code).height)
-        logging.info("Flight measures - Delays of exactly 15 minutes: %s",
-                     df.filter(non_cancelled & has_delay_code
-                               & (pl.col("delay_minutes") == 15)).height)
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            logging.debug(
+                "Polars execution plan\n%s",
+                query.explain(engine="streaming")
+            )
+
+        result_df = query.collect(engine="streaming")
 
         for measure in FLIGHT_MEASURES:
-            logging.info("Flight measures - %s: %s",
-                         measure, result_df[measure].sum())
-
-        logging.info("Flight measures - Output: %s", result_df.height)
+            logging.info(
+                "%s total %s",
+                measure, result_df[measure].sum()
+            )
 
         return write_df(result_df)
 
 
-    @task(doc_md="Aggregate flight measures by aircraft and day")
+    @task(doc_md="Aggregate flight measures by aircraft and day using lazy execution")
     def aggregate_flight_measures(data_path: str):
 
-        df = load_df(data_path).with_columns(
-            pl.col("timeID").str.to_date(strict=False)
-        )
+        source = load_df_lazy(data_path)
 
-        df_agg = (
-            df.group_by(["aircraftID", "timeID"])
+        # Create one record per aircraft and day
+        query = (
+            source
+            .with_columns(
+                pl.col("timeID").str.to_date(strict=False)
+            )
+            .group_by(["aircraftID", "timeID"])
             .agg(pl.col(FLIGHT_MEASURES).sum())
             .sort(["aircraftID", "timeID"])
         )
 
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            logging.debug(
+                "Polars execution plan\n%s",
+                query.explain(engine="streaming")
+            )
+
+        df_agg = query.collect(engine="streaming")
+
+        # Validate daily primary keys
         invalid_keys = df_agg.filter(
             pl.col("aircraftID").is_null()
             | pl.col("timeID").is_null()
@@ -594,33 +751,37 @@ def etl_dag():
             | pl.struct(["aircraftID", "timeID"]).is_duplicated()
         )
 
-        if invalid_keys.height > 0:
-            save_rejected(invalid_keys, "invalid_daily_flight_keys.csv")
-            raise ValueError("Invalid daily flight primary keys.")
+        save_rejected(invalid_keys, "invalid_daily_flight_keys.csv")
 
-        # Validate that aggregation preserves measure totals.
+        if invalid_keys.height > 0:
+            raise ValueError("Invalid daily flight primary keys")
+
+        # Calculate the totals before aggregation
+        original_totals = source.select(
+            pl.len().alias("record_count"),
+            pl.col(FLIGHT_MEASURES).sum()
+        ).collect(engine="streaming")
+
+        # Check that aggregation preserves all measure totals
         for measure in FLIGHT_MEASURES:
 
-            original_total = df[measure].sum()
+            original_total = original_totals[measure][0]
             aggregated_total = df_agg[measure].sum()
 
             if abs(original_total - aggregated_total) > 0.000001:
-                raise ValueError(f"Aggregation changed the total of {measure}.")
+                raise ValueError(
+                    f"Aggregation changed the total of {measure}"
+                )
 
-            logging.info("Aggregation - %s total preserved: %s",
-                         measure, aggregated_total)
+            logging.info(
+                "%s total preserved %s",
+                measure, aggregated_total
+            )
 
-        logging.info("Aggregation - Input: %s, Output: %s",
-                     df.height, df_agg.height)
-
-        logging.info("Aggregation - Aircraft: %s, Dates: %s",
-                     df_agg["aircraftID"].n_unique(),
-                     df_agg["timeID"].n_unique())
-
-        logging.info("Aggregation - Date range: %s to %s",
-                     df_agg["timeID"].min(), df_agg["timeID"].max())
-
-        logging.info("Aggregation - Invalid keys: %s", invalid_keys.height)
+        logging.info(
+            "Aggregated %s flights into %s daily records",
+            original_totals["record_count"][0], df_agg.height
+        )
 
         return write_df(df_agg)
 
@@ -630,14 +791,10 @@ def etl_dag():
     flights_df = load_AIMS_flights()
     slots_df = load_AIMS_slots()
 
-    flights_br11 = clean_BR11(flights_df)
-    flights_br12 = clean_BR12(flights_br11)
-    flights_br14 = clean_BR14(flights_br12)
-    flights_br15 = transform_BR15(flights_br14)
-    flights_br17 = clean_BR17(flights_br15)
-    flights_br18 = clean_BR18(flights_br17)
-
-    flight_measures = compute_flight_measures(flights_br18)
+    # Flight and slot processing can run in parallel
+    validated_identifiers = validate_flight_identifiers(flights_df)
+    validated_flights = validate_flight_data(validated_identifiers)
+    flight_measures = compute_flight_measures(validated_flights)
     daily_flight_measures = aggregate_flight_measures(flight_measures)
 
     slots_br13 = clean_BR13(slots_df)

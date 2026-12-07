@@ -28,3 +28,6 @@ rejected_records/*
 # IDE settings
 .vscode/
 .idea/
+
+# Local benchmark results
+benchmarks/
