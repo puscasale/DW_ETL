@@ -5,6 +5,7 @@ import pendulum
 from datetime import timedelta
 from bisect import bisect_left, bisect_right
 from airflow.sdk import dag, task, get_current_context
+from contextlib import closing
 
 
 STAGING_AREA_PATH = os.environ.get("STAGING_AREA_PATH", "./staging_area")
@@ -114,9 +115,10 @@ def extract_aims(table: str) -> str:
 
     hook = PostgresHook(postgres_conn_id="AIMS")
 
-    with hook.get_conn() as conn:
+    
+    with closing(hook.get_conn()) as conn:
         df = pl.read_database(
-            query=f"SELECT * FROM {table}",
+            query=f"SELECT * FROM public.{table}",
             connection=conn,
             infer_schema_length=None
         )
@@ -280,163 +282,385 @@ def etl_dag():
         return write_df(clean_df)
 
 
-    @task(doc_md="BR16 Detect overlaps and merge maintenance intervals")
-    def clean_BR16(data_path: str):
+    @task(doc_md="BR16 Resolve overlapping flight slots")
+    def clean_BR16(data_path: str, flights_path: str):
 
-        df = load_df(data_path)
+            df = load_df(data_path)
 
-        slot_type = "kind"
-
-        invalid_slots = df.filter(
-            ~pl.col(slot_type)
-            .is_in(["Flight", "Maintenance"])
-            .fill_null(False)
-        )
-
-        save_rejected(invalid_slots, "invalid_slot_types.csv")
-
-        if invalid_slots.height > 0:
-            raise ValueError("Unexpected slot type")
-
-        df_sorted = df.with_columns(
-            pl.col("scheduleddeparture").str.to_datetime(),
-            pl.col("scheduledarrival").str.to_datetime()
-        ).sort(["aircraftregistration", "scheduleddeparture"])
-
-        overlapping_slots = []
-        merged_maintenance = []
-
-        ff_pairs = 0
-        mm_pairs = 0
-        fm_pairs = 0
-
-        # Check overlaps separately for each aircraft
-        for aircraft_df in df_sorted.partition_by("aircraftregistration"):
-
-            rows = aircraft_df.to_dicts()
-
-            flights = [
-                row for row in rows if row[slot_type] == "Flight"
-            ]
-
-            maintenance = [
-                row for row in rows if row[slot_type] == "Maintenance"
-            ]
-
-            flight_starts = sorted(r["scheduleddeparture"] for r in flights)
-            flight_ends = sorted(r["scheduledarrival"] for r in flights)
-
-            maintenance_starts = sorted(
-                r["scheduleddeparture"] for r in maintenance
+            flights_df = load_df(
+                flights_path,
+                schema_overrides={"delaycode": pl.String}
             )
 
-            maintenance_ends = sorted(
-                r["scheduledarrival"] for r in maintenance
+            # Validate slot types
+            invalid_slots = df.filter(
+                ~pl.col("kind")
+                .is_in(["Flight", "Maintenance"])
+                .fill_null(False)
             )
 
-            # Binary search avoids comparing every pair of slots
-            for row in rows:
+            save_rejected(invalid_slots, "invalid_slot_types.csv")
 
-                start = row["scheduleddeparture"]
-                end = row["scheduledarrival"]
+            if invalid_slots.height > 0:
+                raise ValueError("Unexpected slot type")
 
-                overlapping_flights = (
-                    bisect_left(flight_starts, end)
-                    - bisect_right(flight_ends, start)
+            # Parse slot timestamps
+            df = df.with_columns(
+                pl.col("scheduleddeparture").str.to_datetime(
+                    time_unit="us"
+                ),
+                pl.col("scheduledarrival").str.to_datetime(
+                    time_unit="us"
+                )
+            )
+
+            keys = [
+                "aircraftregistration",
+                "scheduleddeparture",
+                "scheduledarrival"
+            ]
+
+            flight_slots = df.filter(
+                pl.col("kind") == "Flight"
+            ).with_row_index("slot_id")
+
+            maintenance_slots = df.filter(
+                pl.col("kind") == "Maintenance"
+            )
+
+            # Prepare flight reference
+            flight_reference = flights_df.select(
+                "flightid",
+                "aircraftregistration",
+
+                pl.col("scheduleddeparture").str.to_datetime(
+                    time_unit="us"
+                ),
+
+                pl.col("scheduledarrival").str.to_datetime(
+                    time_unit="us"
+                ),
+
+                "cancelled",
+                "valid_for_flight_hours"
+            )
+
+            # Check that each slot has a unique flight reference
+            ambiguous_references = flight_reference.filter(
+                pl.struct(keys).is_duplicated()
+            )
+
+            save_rejected(
+                ambiguous_references,
+                "br16_ambiguous_flight_references.csv"
+            )
+
+            unique_reference = flight_reference.filter(
+                ~pl.struct(keys).is_duplicated()
+            )
+
+            # Associate slots with their corresponding flights
+            flight_slots = flight_slots.join(
+                unique_reference,
+                on=keys,
+                how="left",
+                validate="m:1"
+            )
+
+            unmatched_slots = flight_slots.filter(
+                pl.col("flightid").is_null()
+            )
+
+            save_rejected(
+                unmatched_slots,
+                "br16_unmatched_flight_slots.csv"
+            )
+
+            matched_slots = flight_slots.filter(
+                pl.col("flightid").is_not_null()
+            )
+
+            # Assign priority according to flight data quality
+            matched_slots = matched_slots.with_columns(
+
+                pl.when(
+                    ~pl.col("cancelled")
+                    & pl.col("valid_for_flight_hours")
+                )
+                .then(0)
+
+                .when(~pl.col("cancelled"))
+                .then(1)
+
+                .otherwise(2)
+
+                .alias("priority")
+            )
+
+            accepted_slots = []
+            rejected_slots = []
+            original_overlap_pairs = 0
+
+            # Resolve flight overlaps separately for each aircraft
+            for aircraft_df in matched_slots.partition_by(
+                "aircraftregistration"
+            ):
+
+                rows = aircraft_df.sort([
+                    "priority",
+                    "scheduledarrival",
+                    "scheduleddeparture",
+                    "flightid",
+                    "slot_id"
+                ]).to_dicts()
+
+                starts = sorted(
+                    row["scheduleddeparture"] for row in rows
                 )
 
-                overlapping_maintenance = (
-                    bisect_left(maintenance_starts, end)
-                    - bisect_right(maintenance_ends, start)
+                ends = sorted(
+                    row["scheduledarrival"] for row in rows
                 )
 
-                if row[slot_type] == "Flight":
-                    overlapping_flights -= 1
-                    ff_pairs += overlapping_flights
-                    fm_pairs += overlapping_maintenance
+                # Count original overlapping pairs
+                for row in rows:
 
-                elif row[slot_type] == "Maintenance":
-                    overlapping_maintenance -= 1
-                    mm_pairs += overlapping_maintenance
+                    original_overlap_pairs += (
+                        bisect_left(
+                            starts,
+                            row["scheduledarrival"]
+                        )
+                        - bisect_right(
+                            ends,
+                            row["scheduleddeparture"]
+                        )
+                        - 1
+                    )
 
-                if overlapping_flights > 0 or overlapping_maintenance > 0:
-                    overlapping_slots.append({
-                        **row,
-                        "overlapping_flights": overlapping_flights,
-                        "overlapping_maintenance": overlapping_maintenance
-                    })
+                selected = []
+                selected_starts = []
 
-            if not maintenance:
-                continue
+                # Keep higher priority slots without overlaps
+                for row in rows:
 
-            aircraft_id = maintenance[0]["aircraftregistration"]
-            current_start = maintenance[0]["scheduleddeparture"]
-            current_end = maintenance[0]["scheduledarrival"]
+                    start = row["scheduleddeparture"]
+                    end = row["scheduledarrival"]
+
+                    position = bisect_left(
+                        selected_starts, start
+                    )
+
+                    conflict = None
+
+                    # Check the previous accepted interval
+                    if position > 0:
+
+                        previous = selected[position - 1]
+
+                        if previous["scheduledarrival"] > start:
+                            conflict = previous
+
+                    # Check the next accepted interval
+                    if conflict is None and position < len(selected):
+
+                        following = selected[position]
+
+                        if following["scheduleddeparture"] < end:
+                            conflict = following
+
+                    if conflict is not None:
+
+                        rejected_slots.append({
+                            **row,
+                            "conflicting_flightid": conflict["flightid"],
+                            "conflicting_slot_id": conflict["slot_id"],
+                            "conflicting_priority": conflict["priority"],
+                            "rejection_reason": "Overlapping flight slot"
+                        })
+
+                    else:
+
+                        selected.insert(position, row)
+                        selected_starts.insert(position, start)
+
+                accepted_slots.extend(selected)
+
+            original_overlap_pairs //= 2
+
+            accepted_df = pl.DataFrame(
+                accepted_slots,
+                schema=matched_slots.schema
+            )
+
+            rejected_df = pl.DataFrame(
+                rejected_slots,
+                schema={
+                    **matched_slots.schema,
+                    "conflicting_flightid": pl.String,
+                    "conflicting_slot_id": pl.UInt32,
+                    "conflicting_priority": pl.Int32,
+                    "rejection_reason": pl.String
+                }
+            )
+
+            save_rejected(
+                rejected_df,
+                "br16_rejected_flight_slots.csv"
+            )
+
+            # Verify that all original flight slots are accounted for
+            if flight_slots.height != (
+                accepted_df.height
+                + rejected_df.height
+                + unmatched_slots.height
+            ):
+                raise ValueError("BR16 Flight slot count mismatch")
+
+            # Verify that accepted flight slots do not overlap
+            remaining_overlaps = 0
+
+            for aircraft_df in accepted_df.partition_by(
+                "aircraftregistration"
+            ):
+
+                rows = aircraft_df.sort([
+                    "scheduleddeparture",
+                    "scheduledarrival"
+                ]).to_dicts()
+
+                starts = sorted(
+                    row["scheduleddeparture"] for row in rows
+                )
+
+                ends = sorted(
+                    row["scheduledarrival"] for row in rows
+                )
+
+                for row in rows:
+
+                    remaining_overlaps += (
+                        bisect_left(
+                            starts,
+                            row["scheduledarrival"]
+                        )
+                        - bisect_right(
+                            ends,
+                            row["scheduleddeparture"]
+                        )
+                        - 1
+                    )
+
+            remaining_overlaps //= 2
+
+            if remaining_overlaps > 0:
+                raise ValueError("BR16 Unresolved flight overlaps")
 
             # Merge maintenance intervals to prevent double counting
-            for row in maintenance[1:]:
+            merged_maintenance = []
 
-                start = row["scheduleddeparture"]
-                end = row["scheduledarrival"]
+            for aircraft_df in maintenance_slots.partition_by(
+                "aircraftregistration"
+            ):
 
-                if start <= current_end:
-                    current_end = max(current_end, end)
+                rows = aircraft_df.sort(
+                    "scheduleddeparture"
+                ).to_dicts()
 
-                else:
-                    merged_maintenance.append({
-                        "aircraftregistration": aircraft_id,
-                        "scheduleddeparture": current_start,
-                        "scheduledarrival": current_end
-                    })
+                aircraft_id = rows[0]["aircraftregistration"]
 
-                    current_start = start
-                    current_end = end
+                current_start = rows[0]["scheduleddeparture"]
+                current_end = rows[0]["scheduledarrival"]
 
-            merged_maintenance.append({
-                "aircraftregistration": aircraft_id,
-                "scheduleddeparture": current_start,
-                "scheduledarrival": current_end
-            })
+                for row in rows[1:]:
 
-        # Divide by two because pairs of the same type are counted twice
-        ff_pairs //= 2
-        mm_pairs //= 2
+                    start = row["scheduleddeparture"]
+                    end = row["scheduledarrival"]
 
-        save_rejected(
-            pl.DataFrame(overlapping_slots, infer_schema_length=None),
-            "br16_overlapping_slots.csv"
-        )
+                    if start <= current_end:
 
-        merged_df = pl.DataFrame(
-            merged_maintenance,
-            schema={
-                "aircraftregistration": pl.String,
-                "scheduleddeparture": pl.Datetime("us"),
-                "scheduledarrival": pl.Datetime("us")
-            }
-        ).with_columns(
-            (
-                (pl.col("scheduledarrival") - pl.col("scheduleddeparture"))
-                .dt.total_microseconds() / 3_600_000_000
-            ).alias("maintenance_hours")
-        )
+                        current_end = max(current_end, end)
 
-        logging.info(
-            "BR16 overlapping slots %s",
-            len(overlapping_slots)
-        )
+                    else:
 
-        logging.info(
-            "BR16 flight pairs %s maintenance pairs %s mixed pairs %s",
-            ff_pairs, mm_pairs, fm_pairs
-        )
+                        merged_maintenance.append({
+                            "aircraftregistration": aircraft_id,
+                            "scheduleddeparture": current_start,
+                            "scheduledarrival": current_end
+                        })
 
-        logging.info(
-            "BR16 merged maintenance intervals %s",
-            merged_df.height
-        )
+                        current_start = start
+                        current_end = end
 
-        return write_df(merged_df)
+                merged_maintenance.append({
+                    "aircraftregistration": aircraft_id,
+                    "scheduleddeparture": current_start,
+                    "scheduledarrival": current_end
+                })
+
+            merged_df = pl.DataFrame(
+                merged_maintenance,
+                schema={
+                    "aircraftregistration": pl.String,
+                    "scheduleddeparture": pl.Datetime("us"),
+                    "scheduledarrival": pl.Datetime("us")
+                }
+            ).with_columns(
+                (
+                    (
+                        pl.col("scheduledarrival")
+                        - pl.col("scheduleddeparture")
+                    ).dt.total_microseconds()
+                    / 3_600_000_000
+                ).alias("maintenance_hours")
+            )
+
+            # Log BR16 results
+            logging.info(
+                "BR16 original flight slots %s",
+                flight_slots.height
+            )
+
+            logging.info(
+                "BR16 original overlapping flight pairs %s",
+                original_overlap_pairs
+            )
+
+            logging.info(
+                "BR16 unmatched flight slots %s",
+                unmatched_slots.height
+            )
+
+            logging.info(
+                "BR16 accepted flight slots %s",
+                accepted_df.height
+            )
+
+            logging.info(
+                "BR16 rejected overlapping flight slots %s",
+                rejected_df.height
+            )
+
+            logging.info(
+                "BR16 remaining scheduled flight overlaps %s",
+                remaining_overlaps
+            )
+
+            logging.info(
+                "BR16 merged maintenance intervals %s",
+                merged_df.height
+            )
+
+            # Save cleaned flight slots separately
+            write_df(
+                accepted_df.sort([
+                    "aircraftregistration",
+                    "scheduleddeparture"
+                ]),
+                index=1
+            )
+
+            # Preserve the original maintenance output
+            return write_df(merged_df)
 
 
     @task(doc_md="BR14 BR15 BR17 and BR18 Validate flight data")
@@ -576,57 +800,301 @@ def etl_dag():
             clean_df.filter(pl.col("valid_for_flight_hours")).height
         )
 
-        # Check actual flight overlaps and save them for audit
-        # Keep the original flights because we cannot identify the correct times
+        return write_df(clean_df)
+    
+    @task(doc_md="Resolve overlapping actual flights")
+    def resolve_actual_flight_overlaps(
+        flights_path: str,
+        maintenance_path: str
+    ):
 
-        valid_flights = clean_df.filter(
-            pl.col("valid_for_flight_hours")
-        ).with_columns(
-            pl.col("actualdeparture").str.to_datetime(strict=False),
-            pl.col("actualarrival").str.to_datetime(strict=False)
+        df = load_df(
+            flights_path,
+            schema_overrides={"delaycode": pl.String}
         )
 
-        overlapping_flights = []
-        overlap_pairs = 0
+        # Load accepted scheduled flight slots
+        slots_path = os.path.join(
+            os.path.dirname(maintenance_path),
+            "clean_BR16_1.csv"
+        )
 
-        for aircraft_df in valid_flights.partition_by("aircraftregistration"):
+        accepted_slots = load_df(slots_path)
+
+        accepted_ids = set(
+            accepted_slots["flightid"].to_list()
+        )
+
+        # Select flights with valid actual durations
+        valid_flights = df.filter(
+            pl.col("valid_for_flight_hours")
+        ).with_columns(
+            pl.col("actualdeparture").str.to_datetime(),
+            pl.col("actualarrival").str.to_datetime(),
+
+            pl.col("scheduleddeparture")
+            .str.to_datetime(strict=False),
+
+            pl.col("scheduledarrival")
+            .str.to_datetime(strict=False)
+        )
+
+        rejected_flights = []
+        rejected_ids = set()
+        overlapping_flights = []
+        original_overlap_pairs = 0
+
+        # Resolve overlaps separately for each aircraft
+        for aircraft_df in valid_flights.partition_by(
+            "aircraftregistration"
+        ):
 
             rows = aircraft_df.to_dicts()
 
-            starts = sorted(row["actualdeparture"] for row in rows)
-            ends = sorted(row["actualarrival"] for row in rows)
+            starts = sorted(
+                row["actualdeparture"] for row in rows
+            )
 
+            ends = sorted(
+                row["actualarrival"] for row in rows
+            )
+
+            # Count original overlaps and preserve affected flights
             for row in rows:
 
-                start = row["actualdeparture"]
-                end = row["actualarrival"]
-
                 overlap_count = (
-                    bisect_left(starts, end)
-                    - bisect_right(ends, start)
+                    bisect_left(
+                        starts,
+                        row["actualarrival"]
+                    )
+                    - bisect_right(
+                        ends,
+                        row["actualdeparture"]
+                    )
                     - 1
                 )
 
                 if overlap_count > 0:
 
-                    overlap_pairs += overlap_count
+                    original_overlap_pairs += overlap_count
 
                     overlapping_flights.append({
                         **row,
                         "overlap_count": overlap_count
                     })
 
-        # Divide by two because each pair is counted twice
-        overlap_pairs //= 2
+            # Compare scheduled and actual durations
+            def duration_difference(row):
 
+                scheduled_start = row["scheduleddeparture"]
+                scheduled_end = row["scheduledarrival"]
+
+                if (
+                    scheduled_start is None
+                    or scheduled_end is None
+                    or scheduled_end <= scheduled_start
+                ):
+                    return float("inf")
+
+                scheduled_duration = (
+                    scheduled_end - scheduled_start
+                ).total_seconds()
+
+                actual_duration = (
+                    row["actualarrival"]
+                    - row["actualdeparture"]
+                ).total_seconds()
+
+                return abs(
+                    actual_duration - scheduled_duration
+                )
+
+            # Prioritize flights with consistent information
+            rows.sort(
+                key=lambda row: (
+                    not row["br17_valid"],
+                    row["flightid"] not in accepted_ids,
+                    duration_difference(row),
+                    row["actualarrival"],
+                    row["actualdeparture"],
+                    row["flightid"]
+                )
+            )
+
+            selected = []
+            selected_starts = []
+
+            # Select actual flights without overlaps
+            for row in rows:
+
+                start = row["actualdeparture"]
+                end = row["actualarrival"]
+
+                position = bisect_left(
+                    selected_starts, start
+                )
+
+                conflict = None
+
+                # Check the previous accepted flight
+                if position > 0:
+
+                    previous = selected[position - 1]
+
+                    if previous["actualarrival"] > start:
+                        conflict = previous
+
+                # Check the next accepted flight
+                if conflict is None and position < len(selected):
+
+                    following = selected[position]
+
+                    if following["actualdeparture"] < end:
+                        conflict = following
+
+                if conflict is not None:
+
+                    rejected_ids.add(row["flightid"])
+
+                    rejected_flights.append({
+                        **row,
+                        "accepted_scheduled_slot": (
+                            row["flightid"] in accepted_ids
+                        ),
+                        "conflicting_flightid": conflict["flightid"],
+                        "rejection_reason": "Overlapping actual flight"
+                    })
+
+                else:
+
+                    selected.insert(position, row)
+                    selected_starts.insert(position, start)
+
+        original_overlap_pairs //= 2
         save_rejected(
-            pl.DataFrame(overlapping_flights, infer_schema_length=None),
+            pl.DataFrame(
+                overlapping_flights,
+                infer_schema_length=None
+            ),
             "overlapping_actual_flights.csv"
         )
 
         logging.info(
-            "Actual flight overlaps %s pairs and %s affected flights",
-            overlap_pairs, len(overlapping_flights)
+            "Actual flights affected by overlaps %s",
+            len(overlapping_flights)
+        )
+
+        # Save rejected flights for offline analysis
+        rejected_df = pl.DataFrame(
+            rejected_flights,
+            infer_schema_length=None
+        )
+
+        save_rejected(
+            rejected_df,
+            "br16_rejected_actual_flights.csv"
+        )
+
+        # Remove rejected flights from the measure calculation
+        clean_df = df.filter(
+            ~pl.col("flightid").is_in(
+                sorted(rejected_ids)
+            )
+        )
+
+        # Verify record count conservation
+        if df.height != clean_df.height + len(rejected_ids):
+            raise ValueError(
+                "Actual flight record count mismatch"
+            )
+
+        # Validate remaining actual flight intervals
+        remaining_flights = clean_df.filter(
+            pl.col("valid_for_flight_hours")
+        ).with_columns(
+            pl.col("actualdeparture").str.to_datetime(),
+            pl.col("actualarrival").str.to_datetime()
+        )
+
+        remaining_overlaps = 0
+
+        for aircraft_df in remaining_flights.partition_by(
+            "aircraftregistration"
+        ):
+
+            rows = aircraft_df.to_dicts()
+
+            starts = sorted(
+                row["actualdeparture"] for row in rows
+            )
+
+            ends = sorted(
+                row["actualarrival"] for row in rows
+            )
+
+            for row in rows:
+
+                remaining_overlaps += (
+                    bisect_left(
+                        starts,
+                        row["actualarrival"]
+                    )
+                    - bisect_right(
+                        ends,
+                        row["actualdeparture"]
+                    )
+                    - 1
+                )
+
+        remaining_overlaps //= 2
+
+        if remaining_overlaps != 0:
+            raise ValueError(
+                "Unresolved actual flight overlaps"
+            )
+
+        # Verify that cancelled flights are preserved
+        original_cancelled = df.filter(
+            pl.col("cancelled")
+        ).height
+
+        remaining_cancelled = clean_df.filter(
+            pl.col("cancelled")
+        ).height
+
+        if original_cancelled != remaining_cancelled:
+            raise ValueError(
+                "Actual overlap resolution changed cancellations"
+            )
+
+        logging.info(
+            "Original flight records %s",
+            df.height
+        )
+
+        logging.info(
+            "Original actual overlapping pairs %s",
+            original_overlap_pairs
+        )
+
+        logging.info(
+            "Rejected actual flights %s",
+            len(rejected_ids)
+        )
+
+        logging.info(
+            "Retained flight records %s",
+            clean_df.height
+        )
+
+        logging.info(
+            "Remaining actual flight overlaps %s",
+            remaining_overlaps
+        )
+
+        logging.info(
+            "Cancelled flights preserved %s",
+            remaining_cancelled
         )
 
         return write_df(clean_df)
@@ -741,7 +1209,17 @@ def etl_dag():
                 query.explain(engine="streaming")
             )
 
-        df_agg = query.collect(engine="streaming")
+        # Calculate the totals before aggregation
+        totals_query = source.select(
+            pl.len().alias("record_count"),
+            pl.col(FLIGHT_MEASURES).sum()
+        )
+
+        # Execute both lazy queries together
+        df_agg, original_totals = pl.collect_all(
+            [query, totals_query],
+            engine="streaming"
+        )
 
         # Validate daily primary keys
         invalid_keys = df_agg.filter(
@@ -755,12 +1233,27 @@ def etl_dag():
 
         if invalid_keys.height > 0:
             raise ValueError("Invalid daily flight primary keys")
+        
+        # Validate aggregated flight measures
+        invalid_measures = df_agg.filter(
+            pl.any_horizontal([
+                pl.col(measure).is_null()
+                | ~pl.col(measure).is_finite()
+                | (pl.col(measure) < 0)
+                for measure in FLIGHT_MEASURES
+            ]).fill_null(True)
+            | (pl.col("delays") > pl.col("flightCycles"))
+        )
 
-        # Calculate the totals before aggregation
-        original_totals = source.select(
-            pl.len().alias("record_count"),
-            pl.col(FLIGHT_MEASURES).sum()
-        ).collect(engine="streaming")
+        save_rejected(
+            invalid_measures,
+            "invalid_daily_flight_measures.csv"
+        )
+
+        if invalid_measures.height > 0:
+            raise ValueError("Invalid daily flight measures")
+
+        logging.info("Daily flight measure validation passed")
 
         # Check that aggregation preserves all measure totals
         for measure in FLIGHT_MEASURES:
@@ -791,14 +1284,36 @@ def etl_dag():
     flights_df = load_AIMS_flights()
     slots_df = load_AIMS_slots()
 
-    # Flight and slot processing can run in parallel
-    validated_identifiers = validate_flight_identifiers(flights_df)
-    validated_flights = validate_flight_data(validated_identifiers)
-    flight_measures = compute_flight_measures(validated_flights)
-    daily_flight_measures = aggregate_flight_measures(flight_measures)
+    # Flight validation
+    validated_identifiers = validate_flight_identifiers(
+        flights_df
+    )
 
+    validated_flights = validate_flight_data(
+        validated_identifiers
+    )
+
+    # Slot validation
     slots_br13 = clean_BR13(slots_df)
-    maintenance_br16 = clean_BR16(slots_br13)
 
+    maintenance_br16 = clean_BR16(
+        slots_br13,
+        validated_flights
+    )
+
+    # Resolve actual flight overlaps
+    resolved_flights = resolve_actual_flight_overlaps(
+        validated_flights,
+        maintenance_br16
+    )
+
+    # Calculate and aggregate flight measures
+    flight_measures = compute_flight_measures(
+        resolved_flights
+    )
+
+    daily_flight_measures = aggregate_flight_measures(
+        flight_measures
+    )
 
 etl_dag()

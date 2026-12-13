@@ -17,6 +17,14 @@ staging_area/*
 rejected_records/*
 !rejected_records/.gitkeep
 
+# Generated invalid records
+invalid_records/*
+!invalid_records/.gitkeep
+
+# Original source datasets
+data_sources/*
+!data_sources/.gitkeep
+
 # Environment variables and credentials
 .env
 .env.*
@@ -31,3 +39,6 @@ rejected_records/*
 
 # Local benchmark results
 benchmarks/
+
+# Static analysis cache
+.ruff_cache/

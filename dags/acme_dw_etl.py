@@ -1470,7 +1470,25 @@ def etl_dag():
             "delayedMinutes"
         }
 
-        hook = OracleHook(
+        from copy import copy
+
+        class WarehouseOracleHook(OracleHook):
+
+            @classmethod
+            def get_connection(cls, conn_id):
+
+                config = copy(
+                    super().get_connection(conn_id)
+                )
+
+                if not config.extra_dejson.get("service_name"):
+                    raise ValueError("Missing Oracle service name")
+
+                config.schema = None
+
+                return config
+
+        hook = WarehouseOracleHook(
             oracle_conn_id="ORABD"
         )
 
@@ -1483,6 +1501,35 @@ def etl_dag():
             try:
 
                 with conn.cursor() as cursor:
+
+                    # Validate the target Oracle session
+                    cursor.execute("""
+                        SELECT USER,
+                               SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'),
+                               SYS_CONTEXT('USERENV', 'SERVICE_NAME')
+                        FROM dual
+                    """)
+
+                    user, schema, service = cursor.fetchone()
+
+                    expected_user = hook.get_connection(
+                        "ORABD"
+                    ).login.upper()
+
+                    if (
+                        user != expected_user
+                        or schema != expected_user
+                        or service.lower() != "orabd"
+                    ):
+                        raise ValueError(
+                            "Unexpected Oracle destination"
+                        )
+
+                    logging.info(
+                        "Oracle target schema verified: %s",
+                        schema
+                    )
+
 
                     # Prevent concurrent changes during loading
                     cursor.execute(
@@ -1798,12 +1845,14 @@ def etl_dag():
                 )
 
             except Exception:
+                logging.exception("Oracle loading failed")
 
-                conn.rollback()
+                try:
+                    conn.rollback()
+                    logging.info("Oracle transaction rolled back")
 
-                logging.exception(
-                    "Oracle loading failed. Rollback requested."
-                )
+                except Exception:
+                    logging.exception("Oracle rollback failed")
 
                 raise
 
@@ -1915,6 +1964,9 @@ def etl_dag():
         task_id="trigger_amos_etl",
         trigger_dag_id="ACME_AMOS_ETL",
         trigger_run_id="dw__{{ run_id }}",
+        conf={
+            "aims_run_id": "dw__{{ run_id }}"
+        },
         wait_for_completion=True,
         poke_interval=10,
         allowed_states=["success"],
@@ -1927,8 +1979,8 @@ def etl_dag():
     # Resolve source checkpoints
     source_paths = resolve_source_checkpoints()
 
-    # Wait until both source workflows succeed
-    [trigger_aims, trigger_amos] >> source_paths
+    # Run AIMS before AMOS and wait for both workflows
+    trigger_aims >> trigger_amos >> source_paths
 
     # Integrate daily flight and maintenance measures
     aircraft_utilization_df = prepare_aircraft_utilization(

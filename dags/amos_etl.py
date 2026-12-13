@@ -145,32 +145,72 @@ def extract_amos(sql: str, table: str) -> str:
 def etl_dag():
 
     # Extraction
-    @task(doc_md="Load AIMS flight reference for BR8 and BR9")
+    @task(doc_md="Reuse AIMS flight extraction for BR8 and BR9")
     def load_AIMS_reference():
-        from airflow.providers.postgres.hooks.postgres import PostgresHook
-        from contextlib import closing
 
-        hook = PostgresHook(postgres_conn_id="AIMS")
+        context = get_current_context()
 
-        sql = """
-            SELECT
-                flightid::text AS flightid,
-                aircraftregistration::text AS aims_aircraft,
-                scheduleddeparture::date AS aims_flight_date,
-                delaycode::text AS aims_delaycode,
-                cancelled AS aims_cancelled,
-                actualdeparture AS aims_actualdeparture,
-                actualarrival AS aims_actualarrival
-            FROM public.flights
-        """
+        aims_run_id = (
+            context["dag_run"].conf or {}
+        ).get("aims_run_id")
 
-        with closing(hook.get_conn()) as conn:
-            df = pl.read_database(
-                query=sql,
-                connection=conn,
-                infer_schema_length=None
+        if not aims_run_id:
+            raise ValueError("Missing AIMS run ID")
+
+        data_path = os.path.join(
+            STAGING_AREA_PATH,
+            "ACME_AIMS_ETL",
+            aims_run_id,
+            "load_AIMS_flights_0.csv"
+        )
+
+        if not os.path.isfile(data_path):
+            raise FileNotFoundError(data_path)
+
+        # Reuse the original AIMS extraction checkpoint
+        df = (
+            load_df_lazy(
+                data_path,
+                schema_overrides={
+                    "flightid": pl.String,
+                    "aircraftregistration": pl.String,
+                    "scheduleddeparture": pl.String,
+                    "delaycode": pl.String,
+                    "cancelled": pl.Boolean,
+                    "actualdeparture": pl.String,
+                    "actualarrival": pl.String
+                }
             )
+            .select(
+                "flightid",
 
+                pl.col("aircraftregistration")
+                .alias("aims_aircraft"),
+
+                pl.col("scheduleddeparture")
+                .str.to_datetime(strict=False)
+                .dt.date()
+                .alias("aims_flight_date"),
+
+                pl.col("scheduleddeparture")
+                .alias("aims_scheduleddeparture"),
+
+                pl.col("delaycode")
+                .alias("aims_delaycode"),
+
+                pl.col("cancelled")
+                .alias("aims_cancelled"),
+
+                pl.col("actualdeparture")
+                .alias("aims_actualdeparture"),
+
+                pl.col("actualarrival")
+                .alias("aims_actualarrival")
+            )
+            .collect(engine="streaming")
+        )
+
+        # Validate reference identifiers
         invalid_keys = df.filter(
             pl.col("flightid").is_null()
             | (pl.col("flightid").str.strip_chars() == "")
@@ -185,39 +225,118 @@ def etl_dag():
         if invalid_keys.height > 0:
             raise ValueError("Invalid AIMS reference keys")
 
+        logging.info("AIMS run ID: %s", aims_run_id)
+
         logging.info(
-            "AIMS reference extracted flights: %s",
+            "AIMS reference reused from checkpoint: %s",
+            data_path
+        )
+
+        logging.info(
+            "AIMS reference loaded flights: %s",
+            df.height
+        )
+
+        return write_df(df)
+    
+    @task(doc_md="Load cleaned AIMS flights for reconciliation")
+    def load_cleaned_AIMS_flights():
+
+        context = get_current_context()
+
+        aims_run_id = (
+            context["dag_run"].conf or {}
+        ).get("aims_run_id")
+
+        if not aims_run_id:
+            raise ValueError("Missing AIMS run ID")
+
+        data_path = os.path.join(
+            STAGING_AREA_PATH,
+            "ACME_AIMS_ETL",
+            aims_run_id,
+            "resolve_actual_flight_overlaps_0.csv"
+        )
+
+        if not os.path.isfile(data_path):
+            raise FileNotFoundError(data_path)
+
+        df = load_df(
+            data_path,
+            schema_overrides={
+                "flightid": pl.String,
+                "aircraftregistration": pl.String,
+                "delaycode": pl.String,
+                "cancelled": pl.Boolean
+            }
+        )
+
+        # Match the reconciliation input schema
+        df = df.select(
+            "flightid",
+
+            pl.col("aircraftregistration")
+            .alias("aims_aircraft"),
+
+            pl.col("scheduleddeparture")
+            .str.to_datetime(strict=False)
+            .dt.date()
+            .alias("aims_flight_date"),
+
+            pl.col("delaycode")
+            .alias("aims_delaycode"),
+
+            pl.col("cancelled")
+            .alias("aims_cancelled"),
+
+            pl.col("actualdeparture")
+            .alias("aims_actualdeparture"),
+
+            pl.col("actualarrival")
+            .alias("aims_actualarrival")
+        )
+
+        logging.info("AIMS run ID %s", aims_run_id)
+
+        logging.info(
+            "Cleaned AIMS flight records %s",
             df.height
         )
 
         return write_df(df)
 
-    @task(doc_md="Load AIMS maintenance slot reference")
+    @task(doc_md="Load cleaned AIMS maintenance slots")
     def load_AIMS_maintenance_slots():
 
-        from airflow.providers.postgres.hooks.postgres import PostgresHook
-        from contextlib import closing
+        context = get_current_context()
 
-        hook = PostgresHook(postgres_conn_id="AIMS")
+        aims_run_id = (
+            context["dag_run"].conf or {}
+        ).get("aims_run_id")
 
-        sql = """
-            SELECT
-                aircraftregistration,
-                scheduleddeparture,
-                scheduledarrival
-            FROM public.slots
-            WHERE kind::text = 'Maintenance'
-        """
+        if not aims_run_id:
+            raise ValueError("Missing AIMS run ID")
 
-        with closing(hook.get_conn()) as conn:
-            df = pl.read_database(
-                query=sql,
-                connection=conn,
-                infer_schema_length=None
-            )
+        data_path = os.path.join(
+            STAGING_AREA_PATH,
+            "ACME_AIMS_ETL",
+            aims_run_id,
+            "clean_BR16_0.csv"
+        )
+
+        if not os.path.isfile(data_path):
+            raise FileNotFoundError(data_path)
+
+        df = load_df(data_path).select(
+            "aircraftregistration",
+            "scheduleddeparture",
+            "scheduledarrival"
+        )
+
+        logging.info("AIMS run ID %s", aims_run_id)
 
         logging.info(
-            "AIMS maintenance slots extracted: %s",
+            "Cleaned AIMS maintenance intervals %s",
             df.height
         )
 
@@ -857,6 +976,7 @@ def etl_dag():
             raise ValueError("BR10 Record count mismatch")
 
         return write_df(clean_df)
+    
     @task(doc_md="BR8 and BR9 Validate AMOS flight associations")
     def validate_BR8_BR9(
         interruption_path: str,
@@ -879,16 +999,143 @@ def etl_dag():
                 "flightid": pl.String,
                 "aims_aircraft": pl.String,
                 "aims_flight_date": pl.String,
-                "aims_delaycode": pl.String
+                "aims_delaycode": pl.String,
+                "aims_scheduleddeparture": pl.String
             }
         ).with_columns(
             pl.lit(True).alias("aims_found")
         )
 
-        # Integrate AMOS and AIMS using flightID
+        # Derive local and UTC flight dates from AIMS timestamps
+        aims_dates = aims_df.with_columns(
+            pl.col("aims_scheduleddeparture")
+            .str.to_datetime(strict=False)
+            .alias("_scheduled_timestamp")
+        ).with_columns(
+            pl.col("_scheduled_timestamp")
+            .dt.strftime("%d%m%y")
+            .alias("_local_date"),
+
+            pl.col("_scheduled_timestamp")
+            .dt.replace_time_zone(
+                "Europe/Madrid",
+                ambiguous="latest",
+                non_existent="null"
+            )
+            .dt.convert_time_zone("UTC")
+            .dt.strftime("%d%m%y")
+            .alias("_utc_date")
+        )
+
+        # Identify flights whose encoded date uses UTC
+        # and differs from the local scheduled date
+        timezone_candidates = aims_dates.filter(
+            (
+                pl.col("flightid").str.slice(0, 6)
+                == pl.col("_utc_date")
+            )
+            & (
+                pl.col("_local_date")
+                != pl.col("_utc_date")
+            )
+        ).select(
+            pl.concat_str([
+                pl.col("_local_date"),
+                pl.col("flightid").str.slice(6)
+            ]).alias("flightid"),
+
+            pl.col("flightid")
+            .alias("candidate_flightid"),
+
+            pl.col("aims_aircraft")
+            .str.strip_chars()
+            .alias("_match_aircraft"),
+
+            pl.col("_scheduled_timestamp")
+            .dt.date()
+            .alias("_match_date")
+        )
+
+        # Keep only unambiguous recovery candidates
+        recovery_keys = [
+            "flightid",
+            "_match_aircraft",
+            "_match_date"
+        ]
+
+        timezone_candidates = timezone_candidates.filter(
+            ~pl.struct(recovery_keys).is_duplicated()
+        )
+
+        # Preserve existing exact flight associations
+        interruption_df = interruption_df.with_columns(
+            pl.col("flightid")
+            .is_in(aims_df["flightid"].implode())
+            .fill_null(False)
+            .alias("_exact_flight_match"),
+
+            pl.col("aircraftregistration")
+            .str.strip_chars()
+            .alias("_match_aircraft"),
+
+            pl.col("starttime")
+            .str.to_datetime(strict=False)
+            .dt.date()
+            .alias("_match_date")
+        )
+
+        # Search for a timezone-based alternative FlightID
         df = interruption_df.join(
-            aims_df,
-            on="flightid",
+            timezone_candidates,
+            on=recovery_keys,
+            how="left",
+            validate="m:1"
+        )
+
+        # Recover only previously unmatched flight identifiers
+        df = df.with_columns(
+            (
+                ~pl.col("_exact_flight_match")
+                & pl.col("candidate_flightid").is_not_null()
+            ).alias("flightid_timezone_resolved")
+        )
+
+        df = df.with_columns(
+            pl.when(pl.col("flightid_timezone_resolved"))
+            .then(pl.col("candidate_flightid"))
+            .otherwise(pl.col("flightid"))
+            .alias("resolved_flightid")
+        )
+
+        # Preserve all corrected flight associations
+        recovered_flights = df.filter(
+            pl.col("flightid_timezone_resolved")
+        )
+
+        save_invalid_records(
+            recovered_flights,
+            "br9_recovered_flight_associations.csv"
+        )
+
+        logging.info(
+            "FlightID associations recovered through UTC: %s",
+            recovered_flights.height
+        )
+
+        # Remove temporary matching attributes
+        df = df.drop([
+            "_exact_flight_match",
+            "_match_aircraft",
+            "_match_date",
+            "candidate_flightid"
+        ])
+
+        # Integrate AMOS and AIMS using the resolved FlightID
+        df = df.join(
+            aims_df.rename({
+                "flightid": "resolved_flightid"
+            }),
+            on="resolved_flightid",
             how="left",
             validate="m:1"
         )
@@ -903,23 +1150,27 @@ def etl_dag():
             .str.to_date(strict=False)
         )
 
-        # BR8: Extract date encoded in FlightID
+        # BR8: Extract original and resolved FlightID dates
         df = df.with_columns(
             pl.col("flightid")
             .str.slice(0, 6)
             .alias("encoded_date"),
+
+            pl.col("resolved_flightid")
+            .str.slice(0, 6)
+            .alias("resolved_encoded_date"),
 
             pl.col("departure")
             .dt.strftime("%d%m%y")
             .alias("departure_date")
         )
 
-        # Validate original AMOS departure date
+        # Validate the original AMOS departure date
         df = df.with_columns(
             (
                 pl.col("encoded_date")
                 == pl.col("departure_date")
-            ).fill_null(False).alias("br8_valid")
+            ).fill_null(False).alias("br8_original_valid")
         )
 
         # Check aircraft consistency across systems
@@ -930,25 +1181,93 @@ def etl_dag():
             ).fill_null(False).alias("aircraft_match")
         )
 
-        # Use AIMS as the flight-date reference
-        # without modifying the original AMOS date
+        # Apply the same timezone convention as AIMS BR12
         df = df.with_columns(
-            pl.when(
-                pl.col("aims_found")
-                & pl.col("aircraft_match")
+            pl.col("aims_scheduleddeparture")
+            .str.to_datetime(strict=False)
+            .dt.replace_time_zone(
+                "Europe/Madrid",
+                ambiguous="latest",
+                non_existent="null"
             )
-            .then(pl.col("aims_flight_date"))
-            .otherwise(pl.lit(None, dtype=pl.Date))
+            .dt.convert_time_zone("UTC")
+            .dt.date()
+            .alias("aims_utc_date")
+        )
+
+        # Identify date mismatches explained by timezone differences
+        df = df.with_columns(
+            (
+                (
+                    pl.col("resolved_encoded_date")
+                    != pl.col("departure_date")
+                )
+                & pl.col("aims_found")
+                & pl.col("aircraft_match")
+                & (
+                    pl.col("departure")
+                    == pl.col("aims_flight_date")
+                )
+                & (
+                    pl.col("aims_utc_date").dt.strftime("%d%m%y")
+                    == pl.col("resolved_encoded_date")
+                )
+            ).fill_null(False).alias("br8_timezone_resolved")
+        )
+
+        # Preserve the original departure and derive a consistent date
+        df = df.with_columns(
+            pl.when(pl.col("br8_timezone_resolved"))
+            .then(pl.col("aims_utc_date"))
+            .otherwise(pl.col("departure"))
             .alias("resolved_flight_date")
         )
 
+        # Validate the resolved date against the resolved FlightID
+        df = df.with_columns(
+            (
+                pl.col("resolved_flight_date")
+                .dt.strftime("%d%m%y")
+                == pl.col("resolved_encoded_date")
+            ).fill_null(False).alias("br8_valid")
+        )
+
+        # Preserve all original BR8 mismatches
+        br8_original_invalid = df.filter(
+            ~pl.col("br8_original_valid")
+        )
+
+        save_invalid_records(
+            br8_original_invalid,
+            "br8_departure_date_mismatches.csv"
+        )
+
+        # Preserve unresolved inconsistencies separately
         br8_invalid = df.filter(
             ~pl.col("br8_valid")
         )
 
         save_invalid_records(
             br8_invalid,
-            "br8_departure_date_mismatches.csv"
+            "br8_unresolved_date_mismatches.csv"
+        )
+
+        logging.info(
+            "BR8 original date mismatches: %s",
+            br8_original_invalid.height
+        )
+
+        logging.info(
+            "BR8 original mismatches resolved through UTC: %s",
+            df.filter(
+                ~pl.col("br8_original_valid")
+                & pl.col("br8_valid")
+            ).height
+        )
+
+        logging.info(
+            "BR8 total departure date adjustments: %s",
+            df.filter(pl.col("br8_timezone_resolved")).height
         )
 
         # BR9: Validate flight association and delay code
@@ -1025,7 +1344,7 @@ def etl_dag():
             )
 
         logging.info(
-            "BR8 departure date mismatches: %s",
+            "BR8 unresolved departure date mismatches: %s",
             br8_invalid.height
         )
 
@@ -2663,13 +2982,15 @@ def etl_dag():
     resolved_maintenance_df = resolve_maintenance_overlaps(
         merged_maintenance_df
     )
-    # AIMS maintenance reference
+    # Load cleaned AIMS checkpoints
+    cleaned_aims_flights_df = load_cleaned_AIMS_flights()
+
     aims_maintenance_slots_df = load_AIMS_maintenance_slots()
 
     # Reconcile AMOS and AIMS activities
     reconciled_maintenance_df = reconcile_maintenance_with_AIMS(
         resolved_maintenance_df,
-        aims_reference_df,
+        cleaned_aims_flights_df,
         aims_maintenance_slots_df
     )
     # Daily maintenance aggregation
